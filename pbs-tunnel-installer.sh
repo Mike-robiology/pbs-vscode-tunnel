@@ -32,7 +32,7 @@ LOG_DIR=$(ask "Log directory" "$BASE_DIR/logs"); mkdir -p "$BASE_DIR" "$LOG_DIR"
 CODE_CLI_DIR=$(ask "Directory for VS Code CLI ('code' binary)" "$USER_HOME/.vscode_cli")
 VSCODE_CLI_DATA_DIR=$(ask "CLI data directory (tokens/metadata)" "$USER_HOME/.vscode/cli")
 
-AGENT_PARENT_DEF="${TMPDIR:-/tmp}"
+AGENT_PARENT_DEF="${TMPDIR:-$USER_HOME/tmp}"
 AGENT_PARENT=$(ask "Per-job VS Code Server parent directory" "$AGENT_PARENT_DEF")
 
 if [[ -d "$USER_HOME/.vscode-server/extensions" ]]; then
@@ -136,7 +136,7 @@ echo "$URL" > "$URL_FILE"
   echo "========== VS Code Tunnel =========="
   echo "[info] $(date -Is) Host=$(hostname) Job=$PBS_JOBID"
   echo "[info] Tunnel name: $SAFE_TUN_NAME"
-  echo "[info] Connect via: $URL"
+  echo "[info] Connect via Remote-Tunnels extension or in browser: $URL"
   echo "[info] Server data dir (per-job): $VSCODE_AGENT_FOLDER"
   echo "[info] Extensions dir (persistent): $EXT_DIR"
   echo "===================================="
