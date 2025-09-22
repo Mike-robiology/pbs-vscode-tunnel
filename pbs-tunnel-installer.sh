@@ -97,7 +97,12 @@ if [[ -f "$CONFIG" ]]; then set -a; . "$CONFIG"; set +a; fi
 export PATH="${CODE_CLI_DIR:-$HOME/.vscode_cli}:$PATH"
 
 # Tunnel identity (unique per job)
-JOB_SHORT="${PBS_JOBID%%.*}"
+# Safely handle cases where PBS_JOBID may be unset (e.g., during bootstrap)
+JOBID_RAW="${PBS_JOBID-}"
+JOB_SHORT="${JOBID_RAW%%.*}"
+if [[ -z "${JOB_SHORT:-}" ]]; then
+  JOB_SHORT="bootstrap-$(date +%s)-$$"
+fi
 RAW_NAME="$(hostname)_$JOB_SHORT"
 SAFE_TUN_NAME=$(printf "%s" "$RAW_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g;s/^-+|-+$//g')
 
@@ -105,6 +110,27 @@ SAFE_TUN_NAME=$(printf "%s" "$RAW_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's
 LOG_DIR="${LOG_DIR:-$HOME/.vscode-tunnel/logs}"
 mkdir -p "$LOG_DIR"
 LOG_FILE="$LOG_DIR/$JOB_SHORT.log"
+
+# Redirect stdout/stderr to the log file.
+# This ensures all output from this script goes to the file pbs-tunnel is tailing.
+exec >> "$LOG_FILE" 2>&1
+
+# Prepend JobSpec info
+{
+  echo
+  echo "========== PBS Tunnel JobSpec =========="
+  echo "Submitted at : $(date -Is)"
+  echo "JobID        : ${PBS_JOBID-unknown}"
+  echo "Script       : $0"
+  echo "NCPUS        : ${NCPUS:-n/a}"
+  echo "MEM          : ${MEM:-n/a}"
+  echo "WALLTIME     : ${PBS_WALLTIME:-n/a}"
+  echo "Log file     : $LOG_FILE"
+  echo "========================================"
+  echo
+  echo "[info] PBS job started, waiting for tunnel startup"
+}
+
 URL_FILE="$LOG_DIR/$JOB_SHORT.url"
 
 # Per-job server identity (avoids machine collisions)
@@ -115,7 +141,7 @@ mkdir -p "$VSCODE_AGENT_FOLDER"
 # Extensions directory (reuse Remote-SSH if present)
 EXT_DIR="${EXT_DIR:-$HOME/.vscode-server/extensions}"
 if [[ ! -d "$EXT_DIR" ]]; then
-  echo "[warn] $EXT_DIR not found, creating empty extensions dir" | tee -a "$LOG_FILE"
+  echo "[warn] $EXT_DIR not found, creating empty extensions dir"
   mkdir -p "$EXT_DIR"
 fi
 
@@ -123,7 +149,7 @@ fi
 export VSCODE_CLI_DATA_DIR="${VSCODE_CLI_DATA_DIR:-$HOME/.vscode/cli}"
 
 cleanup() {
-  echo "[cleanup] Unregistering tunnel '$SAFE_TUN_NAME'..." | tee -a "$LOG_FILE" || true
+  echo "[cleanup] Unregistering tunnel '$SAFE_TUN_NAME'..."
   code tunnel unregister || true
 }
 trap cleanup EXIT INT TERM
@@ -134,18 +160,18 @@ echo "$URL" > "$URL_FILE"
 {
   echo
   echo "========== VS Code Tunnel =========="
-  echo "[info] $(date -Is) Host=$(hostname) Job=$PBS_JOBID"
+  echo "[info] $(date -Is) Host=$(hostname) Job=${PBS_JOBID-unknown}"
   echo "[info] Tunnel name: $SAFE_TUN_NAME"
-  echo "[info] Connect via Remote-Tunnels extension or in browser: $URL"
+  echo "[info] Connect via: $URL"
   echo "[info] Server data dir (per-job): $VSCODE_AGENT_FOLDER"
   echo "[info] Extensions dir (persistent): $EXT_DIR"
   echo "===================================="
   echo
-} | tee -a "$LOG_FILE"
+}
 
 # Always do device login (robust on HPC)
-echo "[info] Starting device login flow (see code + URL below)" | tee -a "$LOG_FILE"
-code tunnel user login --provider github | tee -a "$LOG_FILE"
+echo "[info] Starting device login flow (see code + URL below)"
+code tunnel user login --provider github
 
 # Start the tunnel
 if command -v stdbuf >/dev/null 2>&1; then
@@ -154,15 +180,16 @@ if command -v stdbuf >/dev/null 2>&1; then
     --name "$SAFE_TUN_NAME" \
     --server-data-dir "$VSCODE_AGENT_FOLDER" \
     --extensions-dir "$EXT_DIR" \
-    --disable-telemetry 2>&1 | tee -a "$LOG_FILE"
+    --disable-telemetry
 else
   code tunnel \
     --accept-server-license-terms \
     --name "$SAFE_TUN_NAME" \
     --server-data-dir "$VSCODE_AGENT_FOLDER" \
     --extensions-dir "$EXT_DIR" \
-    --disable-telemetry 2>&1 | tee -a "$LOG_FILE"
+    --disable-telemetry
 fi
+
 PBSEOF
 chmod +x "$SCRIPT_DEST"
 echo "Wrote PBS script: $SCRIPT_DEST"
@@ -260,7 +287,7 @@ QSUB_ARGS=(-N "vscode_tunnel" -l "select=1:ncpus=${NCPUS}:mem=${MEM}" -l "wallti
 if [[ "$DEBUG" -eq 0 ]]; then
   QSUB_ARGS+=(-o /dev/null -e /dev/null)
 else
-  QSUB_ARGS+=(-j oe)
+  QSUB_ARGS+=(-o "${LOG_DIR}/debug.out" -e "${LOG_DIR}/debug.err")
 fi
 
 # shellcheck disable=SC2206
@@ -270,27 +297,12 @@ JOBID=$(qsub "${QSUB_ARGS[@]}" "$SCRIPT")
 JOB_SHORT="${JOBID%%.*}"
 LOG_FILE="$LOG_DIR/$JOB_SHORT.log"
 
-# Prepend JobSpec info
-{
-  echo
-  echo "========== PBS Tunnel JobSpec =========="
-  echo "Submitted at : $(date -Is)"
-  echo "JobID        : $JOBID"
-  echo "Script       : $SCRIPT"
-  echo "NCPUS        : $NCPUS"
-  echo "MEM          : $MEM"
-  echo "WALLTIME     : $WALL"
-  echo "ENDS AT      : $END_DATETIME"
-  echo "Log file     : $LOG_FILE"
-  echo "Debug mode   : $([[ $DEBUG -eq 1 ]] && echo yes || echo no)"
-  echo "========================================"
-  echo
-  echo "[info] Waiting for startup"
-} >> "$LOG_FILE"
-
-# Wait then tail
+# Wait for the job to create the log, then tail it.
+echo "[info] Job submitted: $JOBID"
+echo "[info] Waiting for log file to appear at: $LOG_FILE"
 while [[ ! -f "$LOG_FILE" ]]; do sleep 1; done
-echo "Tailing live log at: $LOG_FILE"
+
+echo "[info] Tailing live log..."
 tail -n+1 -F "$LOG_FILE" &
 TAILPID=$!
 
