@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# PBS job script: host a VS Code Remote Tunnel on a compute node.
+#
+# Normally submitted by the `pbs-tunnel` launcher, which passes TUNNEL_NAME,
+# NCPUS, MEM, WALL and END_DATETIME through `qsub -v`. Those take precedence
+# over config.env; everything falls back to sane defaults if run standalone.
+
+# Capture values passed via qsub -v BEFORE sourcing config, so config.env
+# cannot overwrite what the launcher actually submitted with.
+PASSED_NCPUS="${NCPUS-}"
+PASSED_MEM="${MEM-}"
+PASSED_WALL="${WALL-}"
+PASSED_END_DATETIME="${END_DATETIME-}"
+PASSED_TUNNEL_NAME="${TUNNEL_NAME-}"
+
+CONFIG="${CONFIG:-$HOME/.config/pbs-vscode-tunnel/config.env}"
+if [[ -f "$CONFIG" ]]; then set -a; . "$CONFIG"; set +a; fi
+
+NCPUS="${PASSED_NCPUS:-${NCPUS:-}}"
+MEM="${PASSED_MEM:-${MEM:-}}"
+WALL="${PASSED_WALL:-}"
+END_DATETIME="${PASSED_END_DATETIME:-}"
+TUNNEL_NAME="${PASSED_TUNNEL_NAME:-${TUNNEL_NAME:-vscode-tunnel}}"
+
+# Ensure VS Code CLI is on PATH
+export PATH="${CODE_CLI_DIR:-$HOME/.vscode_cli}:$PATH"
+
+# Job identity (PBS_JOBID may be unset when run by hand)
+JOBID_RAW="${PBS_JOBID-}"
+JOB_SHORT="${JOBID_RAW%%.*}"
+if [[ -z "${JOB_SHORT:-}" ]]; then
+  JOB_SHORT="manual-$(date +%s)-$$"
+fi
+
+# Logging: redirect everything to the file the launcher tails
+LOG_DIR="${LOG_DIR:-$HOME/.vscode-tunnel/logs}"
+mkdir -p "$LOG_DIR"
+LOG_FILE="$LOG_DIR/$JOB_SHORT.log"
+exec >> "$LOG_FILE" 2>&1
+
+# Tunnel name: VS Code allows max 20 chars, lowercase letters/digits/hyphens
+SAFE_TUN_NAME=$(printf '%s' "$TUNNEL_NAME" \
+  | tr '[:upper:]' '[:lower:]' \
+  | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//')
+SAFE_TUN_NAME="${SAFE_TUN_NAME:0:20}"
+SAFE_TUN_NAME=$(printf '%s' "$SAFE_TUN_NAME" | sed -E 's/-+$//')
+if [[ -z "$SAFE_TUN_NAME" ]]; then SAFE_TUN_NAME="vscode-tunnel"; fi
+
+# Persistent state: shared $HOME means these survive across jobs and nodes,
+# so machine settings, workspace storage and trust decisions are kept.
+SERVER_DATA_DIR="${SERVER_DATA_DIR:-$HOME/.vscode-tunnel/server-data}"
+mkdir -p "$SERVER_DATA_DIR"
+
+EXT_DIR="${EXT_DIR:-$HOME/.vscode-server/extensions}"
+if [[ ! -d "$EXT_DIR" ]]; then
+  echo "[warn] $EXT_DIR not found, creating empty extensions dir"
+  mkdir -p "$EXT_DIR"
+fi
+
+# CLI data dir: holds the GitHub auth token and the tunnel registration, so
+# each job resumes the SAME tunnel (same name/URL, usually no re-login).
+export VSCODE_CLI_DATA_DIR="${VSCODE_CLI_DATA_DIR:-$HOME/.vscode/cli}"
+mkdir -p "$VSCODE_CLI_DATA_DIR"
+
+URL="https://vscode.dev/tunnel/$SAFE_TUN_NAME"
+URL_FILE="$LOG_DIR/$JOB_SHORT.url"
+echo "$URL" > "$URL_FILE"
+
+{
+  echo
+  echo "──────────────────────────────────────────────────"
+  echo "  PBS VS Code Tunnel"
+  echo "──────────────────────────────────────────────────"
+  echo "  Started      $(date -Is)"
+  echo "  JobID        ${PBS_JOBID-unknown}"
+  echo "  Host         $(hostname)"
+  echo "  Script       $0"
+  echo "  Resources    ${NCPUS:-n/a} cpus · ${MEM:-n/a}"
+  echo "  Walltime     ${WALL:-n/a} (ends ~${END_DATETIME:-n/a})"
+  echo "  Tunnel       $SAFE_TUN_NAME"
+  echo "  Connect      $URL"
+  echo "  Server data  $SERVER_DATA_DIR (persistent)"
+  echo "  Extensions   $EXT_DIR (persistent)"
+  echo "  Log file     $LOG_FILE"
+  echo "──────────────────────────────────────────────────"
+  echo
+}
+
+cleanup() {
+  # Deliberately do NOT `code tunnel unregister`: keeping the registration
+  # means the next job resumes the same tunnel identity and URL.
+  echo "[cleanup] $(date -Is) job ending; tunnel '$SAFE_TUN_NAME' going offline (registration kept)"
+}
+trap cleanup EXIT
+
+# Log in only if needed — the token in VSCODE_CLI_DATA_DIR persists, so the
+# GitHub device flow is normally a one-time setup step.
+if code tunnel user show >/dev/null 2>&1; then
+  echo "[info] Already logged in to tunnel service; skipping device login"
+else
+  echo "[info] Starting device login flow (see code + URL below)"
+  code tunnel user login --provider github
+fi
+
+echo "[info] Starting tunnel '$SAFE_TUN_NAME'..."
+CODE_CMD=(code tunnel
+  --accept-server-license-terms
+  --name "$SAFE_TUN_NAME"
+  --server-data-dir "$SERVER_DATA_DIR"
+  --extensions-dir "$EXT_DIR"
+  --disable-telemetry)
+
+if command -v stdbuf >/dev/null 2>&1; then
+  stdbuf -oL -eL "${CODE_CMD[@]}"
+else
+  "${CODE_CMD[@]}"
+fi

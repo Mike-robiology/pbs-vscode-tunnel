@@ -1,0 +1,322 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# pbs-tunnel: submit a PBS job that hosts a VS Code Remote Tunnel, then tail
+# the job's log until it finishes.
+
+# ---------- style (plain text when not a TTY) ----------
+if [[ -t 1 && -t 2 ]] && command -v tput >/dev/null 2>&1 && (( $(tput colors 2>/dev/null || echo 0) >= 8 )); then
+  BOLD=$(tput bold); DIM=$(tput dim); RESET=$(tput sgr0)
+  CYAN=$(tput setaf 6); GREEN=$(tput setaf 2); YELLOW=$(tput setaf 3); RED=$(tput setaf 1)
+  IS_TTY=1
+else
+  BOLD=""; DIM=""; RESET=""; CYAN=""; GREEN=""; YELLOW=""; RED=""
+  IS_TTY=0
+fi
+
+info() { printf '%s %s\n' "${CYAN}▸${RESET}" "$*"; }
+ok()   { printf '%s %s\n' "${GREEN}✓${RESET}" "$*"; }
+warn() { printf '%s %s\n' "${YELLOW}!${RESET}" "$*" >&2; }
+err()  { printf '%s %s\n' "${RED}✗${RESET}" "$*" >&2; }
+
+SPIN_FRAMES=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+SPIN_I=0
+SPIN_START=$SECONDS
+spin() { # spin "message"
+  (( IS_TTY )) || return 0
+  local elapsed=$((SECONDS - SPIN_START))
+  printf '\r%s %s %s' \
+    "${CYAN}${SPIN_FRAMES[SPIN_I]}${RESET}" "$1" \
+    "${DIM}$(printf '%d:%02d' $((elapsed/60)) $((elapsed%60)))${RESET}"
+  SPIN_I=$(( (SPIN_I + 1) % ${#SPIN_FRAMES[@]} ))
+}
+spin_clear() { (( IS_TTY )) && printf '\r\033[K' || true; }
+
+# ---------- config & defaults ----------
+CONFIG="${CONFIG:-$HOME/.config/pbs-vscode-tunnel/config.env}"
+if [[ -f "$CONFIG" ]]; then set -a; . "$CONFIG"; set +a; fi
+
+NCPUS="${NCPUS:-16}"
+MEM="${MEM:-128gb}"
+SCRIPT="${SCRIPT:-$HOME/.vscode-tunnel/vscode-tunnel.pbs}"
+LOG_DIR="${LOG_DIR:-$HOME/.vscode-tunnel/logs}"
+END_TIME="${END_TIME:-03:00}"
+END_DAYS="${END_DAYS:-1}"
+MAX_WALL_SECONDS="${MAX_WALL_SECONDS:-259200}"
+QSUB_EXTRA_FLAGS="${QSUB_EXTRA_FLAGS:-}"
+TUNNEL_NAME="${TUNNEL_NAME:-vscode-tunnel}"
+DEBUG="${DEBUG:-0}"
+FOLLOW="${FOLLOW:-0}"
+
+WALL=""
+END_DATETIME=""
+
+compute_walltime() {
+  # Pick the LATEST occurrence of END_TIME within the next END_DAYS days that
+  # still fits under MAX_WALL_SECONDS. Day 0 (today) is considered last, in
+  # case END_TIME is still ahead of us. Falls back to the cap if nothing fits.
+  local now target diff day
+  now=$(date +%s)
+  for ((day=END_DAYS; day>=0; day--)); do
+    target=$(date -d "today +$day day $END_TIME" +%s)
+    diff=$((target - now))
+    if (( diff > 0 && diff <= MAX_WALL_SECONDS )); then
+      END_DATETIME=$(date -d "@$target" "+%Y-%m-%dT%H:%M")
+      printf -v WALL "%02d:%02d:%02d" $((diff/3600)) $(((diff%3600)/60)) $((diff%60))
+      return 0
+    fi
+  done
+  local capped=$((now + MAX_WALL_SECONDS))
+  END_DATETIME=$(date -d "@$capped" "+%Y-%m-%dT%H:%M")
+  printf -v WALL "%02d:%02d:%02d" $((MAX_WALL_SECONDS/3600)) $(((MAX_WALL_SECONDS%3600)/60)) $((MAX_WALL_SECONDS%60))
+}
+
+usage() {
+  local pad='  %s%-18s%s %s\n'
+  opt() { printf "$pad" "$CYAN" "$1" "$RESET" "$2"; }
+  cont() { printf "$pad" "" "" "" "$1"; }
+  hdr() { printf '\n%s%s%s\n' "$BOLD" "$1" "$RESET"; }
+  ex() { printf '  %-51s %s\n' "$1" "${DIM}# $2${RESET}"; }
+
+  printf '%s %s run a VS Code Remote Tunnel inside a PBS job\n' \
+    "${BOLD}pbs-tunnel${RESET}" "${DIM}·${RESET}"
+  hdr "Usage"
+  printf '  pbs-tunnel [command] [options]\n'
+  hdr "Commands"
+  opt "(none)"           "Submit a tunnel job and stream its log until ready"
+  opt "status"           "Show the tunnel's job, state, URL and log"
+  opt "stop"             "Stop (qdel) the tunnel's job"
+  hdr "Resources"
+  opt "--ncpus N"        "CPUs per job ${DIM}(default: ${NCPUS})${RESET}"
+  opt "--mem SIZE"       "Memory, e.g. 32gb ${DIM}(default: ${MEM})${RESET}"
+  hdr "Scheduling"
+  opt "--end-time HH:MM" "Clock time the job should finish by ${DIM}(default: ${END_TIME})${RESET}"
+  opt "--end-days N"     "Pick the latest end-time up to N days ahead ${DIM}(default: ${END_DAYS})${RESET}"
+  opt "--wall HH:MM:SS"  "Fixed walltime, bypasses the end-time logic"
+  hdr "Tunnel"
+  opt "--name NAME"      "Tunnel name ${DIM}(default: ${TUNNEL_NAME})${RESET}"
+  cont "Use a different name to run a second tunnel concurrently"
+  hdr "Files & output"
+  opt "--follow"         "Keep streaming the log after the tunnel is ready"
+  opt "--script FILE"    "PBS job script ${DIM}(default: ${SCRIPT})${RESET}"
+  opt "--logdir DIR"     "Log directory ${DIM}(default: ${LOG_DIR})${RESET}"
+  opt "--debug"          "Keep PBS .o/.e files in the log dir ${DIM}(default: discard)${RESET}"
+  opt "-h, --help"       "Show this help"
+  hdr "Examples"
+  ex "pbs-tunnel"                                      "submit with config defaults"
+  ex "pbs-tunnel --ncpus 8 --mem 32gb --end-time 02:00" "lighter job, ends 02:00"
+  ex "pbs-tunnel --end-time 03:00 --end-days 3"        "run as long as the cap allows"
+  ex "pbs-tunnel --wall 10:00:00 --debug"              "fixed 10h, keep PBS output files"
+  ex "pbs-tunnel --name scratch"                       "second tunnel alongside the first"
+  ex "pbs-tunnel status"                               "is my tunnel up?"
+  ex "pbs-tunnel stop"                                 "bring the tunnel job down"
+  printf '\n%sConfig: %s%s\n' "$DIM" "$CONFIG" "$RESET"
+  printf '%sPrecedence: flags > environment > config > built-in defaults%s\n' "$DIM" "$RESET"
+}
+
+COMMAND=""
+case "${1-}" in
+  status|stop) COMMAND="$1"; shift ;;
+esac
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --ncpus) NCPUS="$2"; shift 2 ;;
+    --mem) MEM="$2"; shift 2 ;;
+    --wall) WALL="$2"; shift 2 ;;
+    --end-time) END_TIME="$2"; shift 2 ;;
+    --end-days) END_DAYS="$2"; shift 2 ;;
+    --name) TUNNEL_NAME="$2"; shift 2 ;;
+    --script) SCRIPT="$2"; shift 2 ;;
+    --logdir) LOG_DIR="$2"; shift 2 ;;
+    --follow) FOLLOW=1; shift ;;
+    --debug) DEBUG=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) err "Unknown option: $1"; usage >&2; exit 1 ;;
+  esac
+done
+
+# Validate inputs
+[[ "$NCPUS" =~ ^[0-9]+$ ]] || { err "--ncpus must be an integer, got: $NCPUS"; exit 1; }
+[[ "$END_DAYS" =~ ^[0-9]+$ ]] || { err "--end-days must be an integer, got: $END_DAYS"; exit 1; }
+[[ "$END_TIME" =~ ^([01]?[0-9]|2[0-3]):[0-5][0-9]$ ]] || { err "--end-time must be HH:MM, got: $END_TIME"; exit 1; }
+if [[ -n "$WALL" && ! "$WALL" =~ ^[0-9]{1,3}:[0-5][0-9]:[0-5][0-9]$ ]]; then
+  err "--wall must be HH:MM:SS, got: $WALL"; exit 1
+fi
+[[ -f "$SCRIPT" ]] || { err "PBS job script not found: $SCRIPT"; exit 1; }
+
+# Sanitise tunnel name to VS Code's constraints (max 20 chars, [a-z0-9-])
+SAFE_TUN_NAME=$(printf '%s' "$TUNNEL_NAME" \
+  | tr '[:upper:]' '[:lower:]' \
+  | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//')
+SAFE_TUN_NAME="${SAFE_TUN_NAME:0:20}"
+SAFE_TUN_NAME=$(printf '%s' "$SAFE_TUN_NAME" | sed -E 's/-+$//')
+[[ -n "$SAFE_TUN_NAME" ]] || { err "Tunnel name '$TUNNEL_NAME' sanitised to nothing"; exit 1; }
+if [[ "$SAFE_TUN_NAME" != "$TUNNEL_NAME" ]]; then
+  warn "Tunnel name adjusted to VS Code constraints: '$TUNNEL_NAME' -> '$SAFE_TUN_NAME'"
+fi
+
+# PBS job name derived from the tunnel name (15 chars is safe on all PBS)
+JOB_NAME="vst_${SAFE_TUN_NAME}"
+JOB_NAME="${JOB_NAME:0:15}"
+
+# Queued/running jobs for this tunnel (empty if qselect is unavailable)
+tunnel_jobs() {
+  command -v qselect >/dev/null 2>&1 || return 0
+  qselect -N "$JOB_NAME" -u "$USER" 2>/dev/null || true
+}
+
+if [[ "$COMMAND" == "status" || "$COMMAND" == "stop" ]]; then
+  command -v qselect >/dev/null 2>&1 || { err "'$COMMAND' needs the PBS 'qselect' command"; exit 1; }
+  JOBS=$(tunnel_jobs)
+  if [[ -z "$JOBS" ]]; then
+    info "No job queued or running for tunnel '$SAFE_TUN_NAME' ${DIM}(use --name to check another)${RESET}"
+    exit 0
+  fi
+  for j in $JOBS; do
+    if [[ "$COMMAND" == "stop" ]]; then
+      if qdel "$j"; then
+        ok "Stopped $j (tunnel '$SAFE_TUN_NAME')"
+      else
+        err "Failed to stop $j"
+      fi
+      continue
+    fi
+    STATE=$(qstat -f "$j" 2>/dev/null | sed -n 's/^[[:space:]]*job_state = //p' || true)
+    case "$STATE" in
+      R) STATE_TXT="${GREEN}running${RESET}" ;;
+      Q) STATE_TXT="${YELLOW}queued${RESET}" ;;
+      H) STATE_TXT="${YELLOW}held${RESET}" ;;
+      *) STATE_TXT="${STATE:-unknown}" ;;
+    esac
+    echo "${CYAN}╭─${RESET} ${BOLD}$SAFE_TUN_NAME${RESET}"
+    printf '%s  %s%-10s%s %s\n' "${CYAN}│${RESET}" "$DIM" "Job"     "$RESET" "$j"
+    printf '%s  %s%-10s%s %s\n' "${CYAN}│${RESET}" "$DIM" "State"   "$RESET" "$STATE_TXT"
+    printf '%s  %s%-10s%s %s\n' "${CYAN}│${RESET}" "$DIM" "Connect" "$RESET" "https://vscode.dev/tunnel/$SAFE_TUN_NAME"
+    printf '%s  %s%-10s%s %s\n' "${CYAN}│${RESET}" "$DIM" "Log"     "$RESET" "$LOG_DIR/${j%%.*}.log"
+    echo "${CYAN}╰─${RESET}"
+  done
+  exit 0
+fi
+
+# One tunnel name = one host: refuse to double-submit the same tunnel.
+EXISTING=$(tunnel_jobs)
+if [[ -n "$EXISTING" ]]; then
+  err "A job for tunnel '$SAFE_TUN_NAME' is already queued/running:"
+  echo "$EXISTING" | sed 's/^/    /' >&2
+  echo "  Two jobs cannot host the same tunnel. Either reconnect to the existing" >&2
+  echo "  one (pbs-tunnel status), stop it (pbs-tunnel stop), or use --name." >&2
+  exit 1
+fi
+
+mkdir -p "$LOG_DIR"
+
+# Compute walltime from the end-time logic, or — when --wall was given —
+# estimate the end time from now + walltime (assumes the job starts promptly).
+if [[ -z "$WALL" ]]; then
+  compute_walltime
+else
+  IFS=: read -r WH WM WS <<< "$WALL"
+  END_DATETIME=$(date -d "@$(( $(date +%s) + 10#$WH*3600 + 10#$WM*60 + 10#$WS ))" "+%Y-%m-%dT%H:%M")
+fi
+
+# Build qsub args; pass the actual submitted values into the job's env so its
+# JobSpec header reports what was really requested.
+QSUB_ARGS=(
+  -N "$JOB_NAME"
+  -l "select=1:ncpus=${NCPUS}:mem=${MEM}"
+  -l "walltime=${WALL}"
+  -v "CONFIG=${CONFIG},TUNNEL_NAME=${SAFE_TUN_NAME},NCPUS=${NCPUS},MEM=${MEM},WALL=${WALL},END_DATETIME=${END_DATETIME}"
+)
+
+# By default discard PBS .o/.e (the job writes its own log); with --debug,
+# keep them in LOG_DIR under per-job default names (<jobname>.oNNN).
+if [[ "$DEBUG" -eq 0 ]]; then
+  QSUB_ARGS+=(-o /dev/null -e /dev/null)
+else
+  QSUB_ARGS+=(-j oe -o "${LOG_DIR}/")
+fi
+
+# shellcheck disable=SC2206
+[[ -z "$QSUB_EXTRA_FLAGS" ]] || QSUB_ARGS+=($QSUB_EXTRA_FLAGS)
+
+JOBID=$(qsub "${QSUB_ARGS[@]}" "$SCRIPT")
+JOB_SHORT="${JOBID%%.*}"
+LOG_FILE="$LOG_DIR/$JOB_SHORT.log"
+
+echo
+echo "${CYAN}╭─${RESET} ${BOLD}VS Code tunnel${RESET}"
+printf '%s  %s%-10s%s %s\n' "${CYAN}│${RESET}" "$DIM" "Job"       "$RESET" "$JOBID"
+printf '%s  %s%-10s%s %s\n' "${CYAN}│${RESET}" "$DIM" "Tunnel"    "$RESET" "$SAFE_TUN_NAME"
+printf '%s  %s%-10s%s %s\n' "${CYAN}│${RESET}" "$DIM" "Connect"   "$RESET" "https://vscode.dev/tunnel/$SAFE_TUN_NAME"
+printf '%s  %s%-10s%s %s\n' "${CYAN}│${RESET}" "$DIM" "Resources" "$RESET" "${NCPUS} cpus · ${MEM}"
+printf '%s  %s%-10s%s %s\n' "${CYAN}│${RESET}" "$DIM" "Walltime"  "$RESET" "$WALL (ends ~$END_DATETIME)"
+printf '%s  %s%-10s%s %s\n' "${CYAN}│${RESET}" "$DIM" "Log"       "$RESET" "$LOG_FILE"
+echo "${CYAN}╰─${RESET}"
+echo
+
+# Wait for the job to create its log; bail out if the job vanishes from the
+# queue without ever producing one (rejected, deleted, early failure).
+(( IS_TTY )) || info "Waiting for job to start..."
+TICK=0
+QSTAT_FAILS=0
+while [[ ! -f "$LOG_FILE" ]]; do
+  spin "Waiting for job to start"
+  sleep 0.25
+  TICK=$((TICK + 1))
+  (( TICK % 12 == 0 )) || continue
+  if qstat "$JOBID" >/dev/null 2>&1; then
+    QSTAT_FAILS=0
+  else
+    QSTAT_FAILS=$((QSTAT_FAILS + 1))
+    if (( QSTAT_FAILS >= 3 )); then
+      [[ -f "$LOG_FILE" ]] && break
+      spin_clear
+      err "Job $JOBID is no longer queued/running and produced no log."
+      echo "  Re-run with --debug to keep PBS output files for troubleshooting." >&2
+      exit 1
+    fi
+  fi
+done
+spin_clear
+if (( FOLLOW )); then
+  ok "Job started; streaming log ${DIM}(Ctrl-C stops tailing; the job keeps running)${RESET}"
+else
+  ok "Job started; streaming log until the tunnel is ready ${DIM}(--follow to keep streaming)${RESET}"
+fi
+echo
+
+tail -n +1 -F "$LOG_FILE" &
+TAILPID=$!
+trap 'kill "$TAILPID" 2>/dev/null || true' EXIT
+
+# Watch the log. By default detach once the tunnel reports ready; with
+# --follow keep streaming until the job ends. Tolerate transient qstat
+# failures so a momentary PBS server hiccup doesn't end the stream early.
+READY_RE='Open this link in your browser|Connected to an existing tunnel'
+QSTAT_FAILS=0
+TICK=0
+while :; do
+  sleep 2
+  if (( ! FOLLOW )) && grep -qE "$READY_RE" "$LOG_FILE"; then
+    sleep 1 # let tail flush the ready lines
+    kill "$TAILPID" 2>/dev/null || true
+    wait "$TAILPID" 2>/dev/null || true
+    echo
+    ok "Tunnel ready — connect via ${BOLD}https://vscode.dev/tunnel/$SAFE_TUN_NAME${RESET}"
+    info "Job $JOBID runs until ~$END_DATETIME ${DIM}(log: $LOG_FILE)${RESET}"
+    info "Check later with ${BOLD}pbs-tunnel status${RESET} · stop with ${BOLD}pbs-tunnel stop${RESET}"
+    exit 0
+  fi
+  TICK=$((TICK + 1))
+  (( TICK % 3 == 0 )) || continue
+  if qstat "$JOBID" >/dev/null 2>&1; then
+    QSTAT_FAILS=0
+  else
+    QSTAT_FAILS=$((QSTAT_FAILS + 1))
+    (( QSTAT_FAILS >= 3 )) && break
+  fi
+done
+
+echo
+ok "Job $JOBID finished; log closed."
